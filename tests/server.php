@@ -6,7 +6,7 @@
 $path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
 $headers = function_exists('getallheaders') ? getallheaders() : [];
 
-if ($path === '/slow') {
+if ($path === '/slow' || strpos($path, '/slow/') === 0) {
     usleep(1500000);
     header('Content-Type: application/json');
     echo '{"ok":true}';

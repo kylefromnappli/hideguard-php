@@ -15,12 +15,13 @@ namespace HideGuard;
  *   $hg->reportPayment(['reference' => $sessionId, 'outcome' => 'approved']);
  *
  * It never swallows an error: wrap the calls in try/catch where the checkout must go on without
- * HideGuard (README, "fail open").
+ * HideGuard (README, "fail open"). The one exception is guard(), which answers whether a checkout
+ * may start and reads every failure as `unavailable, allowed`, the error kept in its result.
  */
 final class HideGuard
 {
     /** This package's version. Requests carry it as `user-agent: hideguard-php/<version>`. */
-    const VERSION = '0.2.1';
+    const VERSION = '0.4.0';
 
     /** Every payment outcome the collector accepts, in its own order. */
     const PAYMENT_OUTCOMES = Requests::PAYMENT_OUTCOMES;
@@ -100,7 +101,8 @@ final class HideGuard
      *   requestId?: string|null, visitorId?: string|null, ip?: string|null, userAgent?: string|null,
      *   headers?: array<string, string|string[]>|object|null,
      *   payment?: array{card?: string|null, amount?: int|float|null, currency?: string|null, reference?: string|null,
-     *                   method?: string|null, provider?: string|null, accountRef?: string|null}|null
+     *                   method?: string|null, provider?: string|null, accountRef?: string|null,
+     *                   billingCountry?: string|null, cardCountry?: string|null}|null
      * } $input
      * @param array{timeoutMs?: int|float} $options
      * @return array{verdict: string, score: int, reasons: list<array{category: string, code: string, detail: string|null, severity: string, weight: int}>,
@@ -116,6 +118,71 @@ final class HideGuard
                 && self::isNumber(self::field($body, 'score'))
                 && is_array(self::field($body, 'reasons')) && Json::isList($body['reasons']);
         });
+    }
+
+    /**
+     * Whether to let this checkout start: asks `POST /api/v1/verdict` (no payment block, so nothing
+     * is recorded unless the gateway is closed and `record` is given) and reads `gates`.
+     *
+     * **Never throws and never refuses on its own failure.** Unreachable, slow, misconfigured or
+     * answering an error, HideGuard reads `status: 'unavailable', allowed: true`: a checkout that
+     * stops working when a fraud service does is a worse outage than the fraud. Only an operator's
+     * decision refuses (a full block, or a gateway lock naming this method), never a score.
+     *
+     *   $gate = $hg->guard(['requestId' => $requestId, 'ip' => $ip, 'headers' => $request->headers, 'method' => 'stripe'],
+     *                      ['timeoutMs' => 1500]);
+     *   if (!$gate['allowed']) { return response()->json(['code' => 'PAYMENT_METHOD_UNAVAILABLE'], 403); }
+     *   if ($gate['error']) { \Log::warning('hideguard', ['code' => $gate['error']->getErrorCode()]); }
+     *
+     * @param array{
+     *   requestId?: string|null, visitorId?: string|null, ip?: string|null, userAgent?: string|null,
+     *   headers?: array<string, string|string[]>|object|null,
+     *   method?: string|null,
+     *   record?: array{card?: string|null, amount?: int|float|null, currency?: string|null, reference?: string|null,
+     *                  provider?: string|null, accountRef?: string|null, billingCountry?: string|null,
+     *                  cardCountry?: string|null}|null
+     * } $input
+     *
+     *  - `method`: the gateway the buyer chose, one of PAYMENT_METHODS. Null, absent or any other
+     *    name is a gateway this list does not know, which only a full block closes.
+     *  - `record`: when the gateway is closed, record the refusal as a payment session with outcome
+     *    `blocked`, so Payments counts it. The fields are verdict()'s `payment` block; `method` is
+     *    taken from above. Left out, nothing is recorded. Recording failing never changes the answer.
+     *
+     * @param array{timeoutMs?: int|float} $options
+     * @return array{allowed: bool, status: string, gates: array{all: bool, closed: list<string>}|null,
+     *               verdict: array<string, mixed>|null, error: HideGuardError|null, attemptId: string|null}
+     *
+     *  - `status`: `open`, `closed` (an operator closed this gateway to this visitor, the only
+     *    status with `allowed: false`) or `unavailable` (HideGuard could not say; the checkout goes on).
+     *  - `verdict`: the whole verdict reply, when there was one. Do not refuse on it here.
+     *  - `error`: why the status is `unavailable`; null otherwise, and null for a reply that merely
+     *    lacked `gates` (an older collector). Worth logging: a 401 here is a rotated secret.
+     *  - `attemptId`: with `record` on a closed gateway, the recorded attempt, or null when recording failed.
+     */
+    public function guard(array $input, array $options = []): array
+    {
+        try {
+            $reply = $this->verdict(self::visitorPart($input), $options);
+            $gates = self::readGateDirective(self::field($reply, 'gates'));
+            if ($gates === null) {
+                return self::guardResult('unavailable', null, $reply, null, null);
+            }
+            $method = self::readMethod(self::field($input, 'method'));
+            if (!self::gateClosed($gates, $method)) {
+                return self::guardResult('open', $gates, $reply, null, null);
+            }
+            $attemptId = self::recordWanted(self::field($input, 'record'))
+                ? $this->recordBlocked($input, $method, $options)
+                : null;
+            return self::guardResult('closed', $gates, $reply, null, $attemptId);
+        } catch (\Throwable $error) {
+            // A bug is not allowed to refuse a checkout either.
+            $known = $error instanceof HideGuardError
+                ? $error
+                : new HideGuardError(HideGuardError::INVALID_RESPONSE, $error->getMessage(), ['previous' => $error]);
+            return self::guardResult('unavailable', null, null, $known, null);
+        }
     }
 
     /**
@@ -188,6 +255,129 @@ final class HideGuard
     public function trustedKeys(array $options = []): array
     {
         return publicKeyMap($this->signingKeys($options)['keys']);
+    }
+
+    /**
+     * A refused checkout, written as a session whose outcome is `blocked`. Swallows its own failure.
+     *
+     * @param array<string, mixed> $input
+     * @param array<string, mixed> $options
+     * @return string|null
+     */
+    private function recordBlocked(array $input, $method, array $options)
+    {
+        try {
+            $fields = Json::record($input['record']);
+            $payment = array_merge($fields === null ? [] : $fields, ['method' => $method]);
+            $asked = $this->verdict(self::visitorPart($input) + ['payment' => $payment], $options);
+            $result = Json::record(self::field($asked, 'payment'));
+            $attemptId = $result === null ? null : self::field($result, 'attemptId');
+            if (!is_string($attemptId) || $attemptId === '') {
+                return null;
+            }
+            $this->reportPayment(['attemptId' => $attemptId, 'outcome' => 'blocked'], $options);
+            return $attemptId;
+        } catch (\Throwable $error) {
+            return null;
+        }
+    }
+
+    /**
+     * The visitor half of a guard input: everything verdict() takes, and no payment block. Only
+     * keys the caller gave are copied, so a null still travels and an absent field stays absent.
+     *
+     * @param array<string, mixed> $input
+     * @return array<string, mixed>
+     */
+    private static function visitorPart(array $input): array
+    {
+        $visitor = [];
+        foreach (['requestId', 'visitorId', 'ip', 'userAgent', 'headers'] as $key) {
+            if (array_key_exists($key, $input)) {
+                $visitor[$key] = $input[$key];
+            }
+        }
+        return $visitor;
+    }
+
+    /**
+     * Whether `record` asks for a recording, read as JavaScript reads `if (input.record)`: an
+     * empty array is `{}` there, so it records with only the method.
+     *
+     * @param mixed $record
+     */
+    private static function recordWanted($record): bool
+    {
+        return $record !== null && $record !== false && $record !== '' && $record !== 0 && $record !== 0.0;
+    }
+
+    /**
+     * The reply's `gates` field, as `@hideguard/node` reads it. Anything not the shape is null:
+     * neither open nor closed. With `all`, `closed` holds every method; otherwise the known names
+     * it lists, in PAYMENT_METHODS order, and unknown names are dropped.
+     *
+     * @param mixed $raw
+     * @return array{all: bool, closed: list<string>}|null
+     */
+    private static function readGateDirective($raw)
+    {
+        $source = Json::record($raw);
+        if ($source === null) {
+            return null;
+        }
+        $all = self::field($source, 'all');
+        $closed = self::field($source, 'closed');
+        if (!is_bool($all) || !is_array($closed) || !Json::isList($closed)) {
+            return null;
+        }
+        if ($all) {
+            return ['all' => true, 'closed' => self::PAYMENT_METHODS];
+        }
+        $named = [];
+        foreach (self::PAYMENT_METHODS as $method) {
+            if (in_array($method, $closed, true)) {
+                $named[] = $method;
+            }
+        }
+        return ['all' => false, 'closed' => $named];
+    }
+
+    /**
+     * A method this client knows, or null, which only a full block closes.
+     *
+     * @param mixed $raw
+     * @return string|null
+     */
+    private static function readMethod($raw)
+    {
+        return is_string($raw) && in_array($raw, self::PAYMENT_METHODS, true) ? $raw : null;
+    }
+
+    /** @param array{all: bool, closed: list<string>} $gates */
+    private static function gateClosed(array $gates, $method): bool
+    {
+        if ($gates['all']) {
+            return true;
+        }
+        return $method !== null && in_array($method, $gates['closed'], true);
+    }
+
+    /**
+     * @param array{all: bool, closed: list<string>}|null $gates
+     * @param array<string, mixed>|null $verdict
+     * @return array{allowed: bool, status: string, gates: array{all: bool, closed: list<string>}|null,
+     *               verdict: array<string, mixed>|null, error: HideGuardError|null, attemptId: string|null}
+     */
+    private static function guardResult(string $status, $gates, $verdict, $error, $attemptId): array
+    {
+        return [
+            'allowed' => $status !== 'closed',
+            'status' => $status,
+            'gates' => $gates,
+            'verdict' => $verdict,
+            'error' => $error,
+            'attemptId' => $attemptId,
+        ];
     }
 
     /**

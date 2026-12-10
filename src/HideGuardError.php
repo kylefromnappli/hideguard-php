@@ -19,7 +19,8 @@ namespace HideGuard;
  *
  * The client never swallows one. A checkout that must keep working when HideGuard does not
  * answer is the merchant's decision and is a try/catch at the call site (see README); an SDK
- * that decided it for them would also hide the 401 from a rotated secret.
+ * that decided it for them would also hide the 401 from a rotated secret. guard() alone returns
+ * its error in its result instead of throwing it, so the 401 is still there to log.
  */
 class HideGuardError extends \RuntimeException
 {

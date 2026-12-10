@@ -59,12 +59,30 @@ and `cardDetails`.
 `cardDetails` that looks like a PAN throws `HideGuardError` with code `card_number`, and nothing
 is sent.
 
+## Before creating a checkout: `guard()`
+
+```php
+$gate = $hg->guard(['requestId' => $requestId, 'ip' => $clientIp, 'headers' => getallheaders(), 'method' => 'stripe'],
+                   ['timeoutMs' => 1500]);
+if ($gate['error'] !== null) { error_log('[hideguard] ' . $gate['error']->getErrorCode()); } // the checkout still goes on
+if (!$gate['allowed']) { /* answer 403: this payment method is unavailable */ }
+```
+
+`guard()` returns `allowed`, `status` (`open`, `closed` or `unavailable`), `gates`, `verdict`,
+`error` and `attemptId`. Only an operator's decision closes a gateway (a full block, or a gateway
+lock naming this method), never a score. It never throws: an outage, a timeout, an error reply or
+a bad argument is `unavailable` with `allowed: true` and the reason in `error`. A `method` of null
+or one not in `PAYMENT_METHODS` is closed only by a full block. With `record` (the verdict's
+`payment` fields, minus `method`), a closed gateway is also written as a session with outcome
+`blocked`, and `attemptId` names it.
+
 ## Errors
 
 Every failure is a `HideGuardError` with `getErrorCode()` (`http`, `timeout`, `network`,
 `invalid_response`, `card_number`, `invalid_argument`), `getStatus()` (null when there was no HTTP
 answer), `getBody()` (the parsed reply) and `getField()`. The client never swallows errors:
-failing open is your call, made at the call site as above.
+failing open is your call, made at the call site as above. `guard()` is the one exception: it
+returns its error in its result.
 
 ## Verifying a relayed reply
 

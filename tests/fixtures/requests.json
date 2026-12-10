@@ -93,7 +93,9 @@
         "payment": {
           "accountRef": "user-1234",
           "amount": 49.99,
+          "billingCountry": "US",
           "card": "fp_abc123",
+          "cardCountry": "VN",
           "currency": "USD",
           "method": "stripe",
           "provider": "VCB",
@@ -102,7 +104,7 @@
       },
       "name": "payment block, every field",
       "request": {
-        "body": "{\"payment\":{\"card\":\"fp_abc123\",\"amount\":49.99,\"currency\":\"USD\",\"reference\":\"cs_live_a1B2c3\",\"method\":\"stripe\",\"provider\":\"VCB\",\"accountRef\":\"user-1234\"}}",
+        "body": "{\"payment\":{\"card\":\"fp_abc123\",\"amount\":49.99,\"currency\":\"USD\",\"reference\":\"cs_live_a1B2c3\",\"method\":\"stripe\",\"provider\":\"VCB\",\"accountRef\":\"user-1234\",\"billingCountry\":\"US\",\"cardCountry\":\"VN\"}}",
         "headers": {
           "accept": "application/json",
           "user-agent": "hideguard-sdk-fixture/1",

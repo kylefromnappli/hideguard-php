@@ -372,6 +372,104 @@ same(['approved', 'declined', 'blocked', 'abandoned'], HideGuard::PAYMENT_OUTCOM
 same(['stripe', 'paypal', 'bank', 'crypto', 'balance'], HideGuard::PAYMENT_METHODS, 'PAYMENT_METHODS');
 same(2, HideGuard::SIGNATURE_PROTOCOL, 'SIGNATURE_PROTOCOL');
 
+/* ---------------------------------------------------------------- guard.json */
+
+// Each case is the real Node guard() run against a scripted collector. The same replies go
+// through a fake transport here, and the calls made and the answer given must be the same.
+$guard = fixture('guard.json', true);
+$guardKeys = ['allowed', 'status', 'gates', 'verdict', 'error', 'attemptId'];
+foreach ($guard['cases'] as $case) {
+    $what = "guard: {$case['name']}";
+    $answers = [];
+    foreach ($case['replies'] as $reply) {
+        if (isset($reply['timeout'])) {
+            $answers[] = TransportException::timeout('scripted timeout');
+        } elseif (isset($reply['network'])) {
+            $answers[] = TransportException::network('scripted network failure');
+        } else {
+            $answers[] = ['status' => $reply['status'], 'body' => $reply['body']];
+        }
+    }
+    $transport = new FakeTransport($answers);
+    $hg = new HideGuard(['secretKey' => $guard['secret'], 'endpoint' => $guard['endpoint'], 'transport' => $transport]);
+    try {
+        $result = $hg->guard($case['input'], isset($case['options']) ? $case['options'] : []);
+    } catch (Throwable $thrown) {
+        check(false, "{$what}: threw " . get_class($thrown) . ': ' . $thrown->getMessage());
+        continue;
+    }
+    same($guardKeys, array_keys($result), "{$what}: the result's keys");
+    $calls = [];
+    foreach ($transport->requests as $request) {
+        $calls[] = ['body' => $request['body'], 'method' => $request['method'], 'url' => $request['url']];
+    }
+    same($case['calls'], $calls, "{$what}: the calls made, bodies byte for byte");
+    $expected = $case['result'];
+    foreach (['allowed', 'status', 'gates', 'verdict', 'attemptId'] as $key) {
+        same($expected[$key], $result[$key], "{$what}: {$key}");
+    }
+    $error = $result['error'];
+    if ($expected['error'] === null) {
+        same(null, $error, "{$what}: no error");
+        continue;
+    }
+    if (!$error instanceof HideGuardError) {
+        check(false, "{$what}: error is a HideGuardError");
+        continue;
+    }
+    $actualError = ['body' => $error->getBody(), 'code' => $error->getErrorCode(), 'field' => $error->getField(), 'status' => $error->getStatus()];
+    $expectedError = $expected['error'];
+    unset($expectedError['message']);
+    same($expectedError, $actualError, "{$what}: error");
+    // Refusal wording is each package's own, as in requests.json; every other message is shared.
+    if (!in_array($expected['error']['code'], [HideGuardError::INVALID_ARGUMENT, HideGuardError::CARD_NUMBER], true)) {
+        same($expected['error']['message'], $error->getMessage(), "{$what}: error message");
+    }
+}
+
+$lock = json_encode(['verdict' => 'allow', 'score' => 0, 'reasons' => [], 'source' => 'visit', 'visitorId' => null,
+    'gates' => ['all' => false, 'closed' => ['stripe']]]);
+$attempt = json_encode(['verdict' => 'allow', 'score' => 0, 'reasons' => [], 'source' => 'visit', 'visitorId' => null,
+    'gates' => ['all' => false, 'closed' => ['stripe']], 'payment' => ['attemptId' => 'att_1', 'measured' => true, 'method' => 'stripe', 'reference' => null]]);
+$transport = new FakeTransport([
+    ['status' => 200, 'body' => $lock],
+    ['status' => 200, 'body' => $attempt],
+    ['status' => 200, 'body' => '{"ok":true,"declineCode":null,"card":false,"eventId":null,"cardDetails":null,"recorded":false}'],
+]);
+$result = client($transport, ['timeoutMs' => 5000])->guard(['method' => 'stripe', 'record' => ['amount' => 1]], ['timeoutMs' => 1500]);
+same('att_1', $result['attemptId'], 'guard() with record over a fake transport');
+same([1500, 1500, 1500], array_column($transport->requests, 'timeoutMs'), 'guard()\'s per-call timeout reaches every call it makes');
+
+final class ThrowingHeaders
+{
+    /** @var Throwable */
+    private $error;
+
+    public function __construct(Throwable $error)
+    {
+        $this->error = $error;
+    }
+
+    public function get($name)
+    {
+        throw $this->error;
+    }
+}
+
+foreach (['an exception' => new RuntimeException('header bag broke'), 'an Error' => new TypeError('header bag broke')] as $kind => $thrown) {
+    $transport = new FakeTransport([]);
+    try {
+        $result = client($transport)->guard(['method' => 'stripe', 'headers' => new ThrowingHeaders($thrown)]);
+    } catch (Throwable $escaped) {
+        $result = null;
+    }
+    $what = "guard() survives {$kind} from the caller's own header bag";
+    same(true, $result !== null && $result['allowed'] && $result['status'] === 'unavailable', $what);
+    same('invalid_response', $result !== null && $result['error'] ? $result['error']->getErrorCode() : null, "{$what}: as invalid_response");
+    same($thrown, $result !== null && $result['error'] ? $result['error']->getPrevious() : null, "{$what}: the cause kept");
+    same([], $transport->requests, "{$what}: and nothing was sent");
+}
+
 /* ------------------------------------------------- the real transports, local */
 
 if (function_exists('proc_open')) {
@@ -438,6 +536,14 @@ if (function_exists('proc_open')) {
         $echoed = $error ? $error->getBody() : null;
         same('/api/v1/site', is_array($echoed) ? $echoed['path'] : null, "{$name}: the client asked the right route");
         same('sk_live_1', is_array($echoed) ? $echoed['headers']['x-api-key'] : null, "{$name}: with the secret in x-api-key");
+
+        // guard() over the real transport: a collector slower than the per-call timeout is
+        // unavailable, allowed, and given up on near the timeout rather than the client's.
+        $hg = new HideGuard(['secretKey' => 'sk_live_1', 'endpoint' => "{$base}/slow", 'transport' => $real, 'timeoutMs' => 5000]);
+        $started = microtime(true);
+        $gate = $hg->guard(['method' => 'stripe'], ['timeoutMs' => 300]);
+        same([true, 'unavailable', 'timeout'], [$gate['allowed'], $gate['status'], $gate['error'] ? $gate['error']->getErrorCode() : null], "{$name}: guard() on a slow collector");
+        check(microtime(true) - $started < 1.2, "{$name}: guard() gave up near its per-call timeout");
     }
     proc_terminate($server);
     proc_close($server);
