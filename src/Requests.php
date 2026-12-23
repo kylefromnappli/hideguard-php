@@ -42,7 +42,7 @@ final class Requests
         'sec-fetch-mode' => 'secFetchMode',
     ];
 
-    const PAYMENT_FIELDS = ['card', 'amount', 'currency', 'reference', 'method', 'provider', 'accountRef', 'billingCountry', 'cardCountry'];
+    const PAYMENT_FIELDS = ['card', 'amount', 'currency', 'reference', 'method', 'provider', 'accountRef', 'email', 'billingCountry', 'cardCountry'];
 
     const REPORT_FIELDS = ['attemptId', 'reference', 'outcome', 'declineCode', 'card', 'eventId'];
 

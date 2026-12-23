@@ -118,6 +118,27 @@
     {
       "input": {
         "payment": {
+          "accountRef": "user-1234",
+          "email": "nguoi.mua@example.com",
+          "method": "stripe"
+        }
+      },
+      "name": "payment.email travels beside accountRef",
+      "request": {
+        "body": "{\"payment\":{\"method\":\"stripe\",\"accountRef\":\"user-1234\",\"email\":\"nguoi.mua@example.com\"}}",
+        "headers": {
+          "accept": "application/json",
+          "user-agent": "hideguard-sdk-fixture/1",
+          "content-type": "application/json",
+          "x-api-key": "sk_test_fixture_0123456789"
+        },
+        "method": "POST",
+        "url": "https://hideguard.io/api/v1/verdict"
+      }
+    },
+    {
+      "input": {
+        "payment": {
           "amount": 0,
           "reference": "HDPX00001234DP567",
           "method": "bank"

@@ -21,7 +21,7 @@ namespace HideGuard;
 final class HideGuard
 {
     /** This package's version. Requests carry it as `user-agent: hideguard-php/<version>`. */
-    const VERSION = '0.4.0';
+    const VERSION = '0.4.1';
 
     /** Every payment outcome the collector accepts, in its own order. */
     const PAYMENT_OUTCOMES = Requests::PAYMENT_OUTCOMES;
@@ -101,7 +101,7 @@ final class HideGuard
      *   requestId?: string|null, visitorId?: string|null, ip?: string|null, userAgent?: string|null,
      *   headers?: array<string, string|string[]>|object|null,
      *   payment?: array{card?: string|null, amount?: int|float|null, currency?: string|null, reference?: string|null,
-     *                   method?: string|null, provider?: string|null, accountRef?: string|null,
+     *                   method?: string|null, provider?: string|null, accountRef?: string|null, email?: string|null,
      *                   billingCountry?: string|null, cardCountry?: string|null}|null
      * } $input
      * @param array{timeoutMs?: int|float} $options
@@ -139,7 +139,7 @@ final class HideGuard
      *   headers?: array<string, string|string[]>|object|null,
      *   method?: string|null,
      *   record?: array{card?: string|null, amount?: int|float|null, currency?: string|null, reference?: string|null,
-     *                  provider?: string|null, accountRef?: string|null, billingCountry?: string|null,
+     *                  provider?: string|null, accountRef?: string|null, email?: string|null, billingCountry?: string|null,
      *                  cardCountry?: string|null}|null
      * } $input
      *
